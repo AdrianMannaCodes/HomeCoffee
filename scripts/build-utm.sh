@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Builds HomeCoffee-1.0.utm: an Alpine-based raw disk image (EFI + root) with the full GUI desktop, plus UTM config.
-# Must run as root (sudo) on a Linux host. Env: ARCH (x86_64|aarch64, default x86_64), DISK_GB (default 2).
-# Output: build/HomeCoffee-1.0.utm/{config.plist,Data/disk.img} (unzipped bundle folder).
-# config.plist follows UTM's Configuration/*.swift decoders (ConfigurationVersion 4, singular Display/Drive/Network keys).
-# qemu-user emulation is only used when ARCH differs from the host (never for x86_64 on an x86_64 runner).
+# Builds HomeCoffee.utm: an Alpine-based raw disk image (EFI + root) with the Red Star OS 3.0 (Aqua) GUI desktop,
+# plus a UTM config.plist for UTM's Apple Virtualization backend (VZVirtualMachine, native Hypervisor, no QEMU/TCG).
+# Must run as root (sudo) on a native aarch64 Linux host. Apple Virtualization only runs aarch64 guests on Apple Silicon,
+# so ARCH is fixed to aarch64 and no emulator is used. Env: DISK_GB (default 2).
+# Output: build/HomeCoffee.utm/{config.plist,Data/disk.img} (unzipped bundle folder).
+# Package the bundle with scripts/package-homecoffee-utm.sh to get build/HomeCoffee.utm.zip.
 set -eEuxo pipefail
 
-ARCH="${ARCH:-x86_64}"
+ARCH="aarch64"
 DISK_GB="${DISK_GB:-2}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$REPO/build"
-BUNDLE="$BUILD/HomeCoffee-1.0.utm"
+BUNDLE="$BUILD/HomeCoffee.utm"
 IMG="$BUILD/disk.img"
 MNT="$BUILD/mnt"
 LOOP=""
@@ -26,70 +27,19 @@ if [ "$(id -u)" -ne 0 ]; then
   echo '::error::must run as root: use sudo bash scripts/build-utm.sh' >&2
   exit 1
 fi
+if [ "$HOST_ARCH" != "aarch64" ] && [ "$HOST_ARCH" != "arm64" ]; then
+  echo "::error::host is $HOST_ARCH; Apple Virtualization needs an aarch64 build host (no emulation)" >&2
+  exit 1
+fi
 
-case "$ARCH" in
-  x86_64)  EFI_TARGET=x86_64-efi; QEMU_BIN=""; UTM_TARGET=q35; UTM_DISPLAY=VGA; UTM_NET=e1000; UTM_SOUND=intel-hda; ROOT_DEV=/dev/vda2 ;;
-  aarch64) EFI_TARGET=arm64-efi; QEMU_BIN=qemu-aarch64-static; UTM_TARGET=virt; UTM_DISPLAY=virtio-ramfb; UTM_NET=virtio-net-pci; UTM_SOUND=intel-hda; ROOT_DEV=/dev/vda2 ;;
-  *) echo "unsupported ARCH: $ARCH" >&2; exit 1 ;;
-esac
-
-# Emulation is needed only for a foreign guest arch.
-NEED_QEMU=0
-if [ -n "$QEMU_BIN" ] && [ "$ARCH" != "$HOST_ARCH" ]; then NEED_QEMU=1; fi
-log "emulation needed: $NEED_QEMU"
+# Apple Virtualization (VZVirtualMachine) settings used by the UTM bundle below.
+UTM_TARGET=virt
+UTM_DISPLAY=virtio-gpu
+UTM_NET=virtio-net-pci
+UTM_SOUND=intel-hda
+ROOT_DEV=/dev/vda2
 
 mkdir -p "$BUILD" "$MNT"
-
-# Return 0 and print the path if $1 is a real, executable ELF file (symlinks followed).
-is_usable_elf() {
-  local real
-  real="$(readlink -f "$1" 2>/dev/null || true)"
-  if [ -z "$real" ] || [ ! -f "$real" ]; then
-    log "  candidate $1: not a regular file (resolved to '${real:-nothing}')"
-    return 1
-  fi
-  if [ ! -x "$real" ]; then
-    log "  candidate $real: not executable"
-    return 1
-  fi
-  if [ "$(head -c 4 "$real" | od -An -c | tr -d ' ')" != '177ELF' ]; then
-    log "  candidate $real: not an ELF binary"
-    return 1
-  fi
-  echo "$real"
-}
-
-# Resolve a usable static qemu-user binary (PATH, /usr/bin, then multiarch standalone download).
-# Only called for a foreign guest arch.
-resolve_qemu() {
-  local name="$1" cand found dest code
-  log "resolving $name"
-  for cand in "$(command -v "$name" 2>/dev/null || true)" "/usr/bin/$name"; do
-    [ -n "$cand" ] || continue
-    if found="$(is_usable_elf "$cand")"; then
-      log "found usable emulator: $found"
-      echo "$found"
-      return 0
-    fi
-  done
-  log "no usable $name installed; trying multiarch standalone download"
-  dest="$BUILD/bin/$name"
-  mkdir -p "$BUILD/bin"
-  code="$(curl -sSL --retry 3 -w '%{http_code}' -o "$dest" \
-    "https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/$name" || true)"
-  log "download HTTP status: ${code:-none}, size: $(stat -c %s "$dest" 2>/dev/null || echo 0) bytes"
-  if [ "${code:-}" != "200" ]; then
-    echo "::error::could not download $name (HTTP ${code:-none})" >&2
-    return 1
-  fi
-  chmod +x "$dest"
-  if found="$(is_usable_elf "$dest")"; then
-    echo "$found"
-    return 0
-  fi
-  echo "::error::downloaded $name is not a usable ELF binary" >&2
-  return 1
-}
 
 step 1 "loop device nodes"
 for i in 0 1 2 3 4 5 6 7; do
@@ -153,16 +103,8 @@ tar -xzf "$BUILD/$MINI" -C "$MNT"
 # The image gets its own static resolv.conf in step 14.
 cp /etc/resolv.conf "$MNT/etc/resolv.conf"
 
-step 7 "emulator setup"
-if [ "$NEED_QEMU" -eq 1 ]; then
-  QEMU_PATH="$(resolve_qemu "$QEMU_BIN")"
-  log "using emulator: $QEMU_PATH"
-  mkdir -p "$MNT/usr/bin"
-  cp -L "$QEMU_PATH" "$MNT/usr/bin/$QEMU_BIN"
-  chmod +x "$MNT/usr/bin/$QEMU_BIN"
-else
-  log "skipped: native $ARCH build on $HOST_ARCH host, no qemu needed"
-fi
+step 7 "native build: no emulator needed (aarch64 guest on aarch64 host)"
+log "skipped: no qemu-user, Apple Virtualization runs the guest natively"
 
 step 8 "bind pseudo-filesystems into chroot"
 mkdir -p "$MNT/proc" "$MNT/sys" "$MNT/dev"
@@ -292,7 +234,6 @@ case "$BROWSER_PKG" in
     #   --kiosk, --window-position=0,0, --window-size=1024,768: without a WM nothing else sizes the window,
     #     so position and size are set explicitly to the iPad 8 (1024x768) preset.
     #   --no-sandbox, --disable-dev-shm-usage: root cannot use the setuid sandbox, and /dev/shm is small in the VM.
-    #   --disable-gpu: VGA/fbdev has no GL acceleration, so Chromium uses its software path.
     #   --force-device-scale-factor=1: keeps the 1024x768 layout at 1x so the page is not rendered at a larger scale.
     #   --disable-renderer-backgrounding, --disable-backgrounding-occluded-windows: stop Chromium from throttling
     #     the kiosk page as if it were hidden, which is what made it stutter.
@@ -302,7 +243,7 @@ case "$BROWSER_PKG" in
     #   --auto-accept-camera-and-microphone-capture: grants camera and mic permission using the real device.
     #   --max-gum-fps=30: caps camera frame delivery at 30 fps so the capture stream does not peg the CPU.
     #   --password-store=basic, --user-data-dir: keep the kiosk profile separate and skip the keyring.
-    BROWSER_CMD="chromium --kiosk --window-position=0,0 --window-size=1024,768 --no-sandbox --disable-dev-shm-usage --disable-gpu --force-device-scale-factor=1 --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-networking --disable-translate --no-first-run --no-default-browser-check --disable-infobars --autoplay-policy=no-user-gesture-required --auto-accept-camera-and-microphone-capture --max-gum-fps=30 --password-store=basic --user-data-dir=/root/.config/chromium-kiosk $URL" ;;
+    BROWSER_CMD="chromium --kiosk --window-position=0,0 --window-size=1024,768 --no-sandbox --disable-dev-shm-usage --force-device-scale-factor=1 --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-networking --disable-translate --no-first-run --no-default-browser-check --disable-infobars --autoplay-policy=no-user-gesture-required --auto-accept-camera-and-microphone-capture --max-gum-fps=30 --password-store=basic --user-data-dir=/root/.config/chromium-kiosk $URL" ;;
   *)
     echo "no kiosk browser recorded in /root/.hc-browser (got '$BROWSER_PKG')" >>/var/log/hc-browser.log
     exit 1 ;;
@@ -316,7 +257,7 @@ done
 XINITRC
 chmod 0755 "$MNT/root/.xinitrc"
 
-# Boot fix: root is pinned to the virtio disk partition (UTM exposes it as vda, partition 2) with an explicit ext4 type.
+# Boot fix: root is pinned to the virtio disk partition (Apple Virtualization exposes it as vda, partition 2) with an explicit ext4 type.
 # panic=0 is intentionally NOT set: Alpine init exits ("Attempted to kill init") instead of opening a recovery shell when panic= is set.
 # Verbose (no 'quiet') so boot errors are visible. GRUB menu stays visible for 3 seconds.
 cat > "$MNT/etc/default/grub" <<GRUBDEF
@@ -331,14 +272,14 @@ GRUB_SERIAL_COMMAND="serial --unit=0 --speed=115200"
 GRUB_DISABLE_OS_PROBER=true
 GRUBDEF
 
-# mkinitfs must include virtio block + ext4 so the root partition is found under UTM's virtio disk.
+# mkinitfs must include virtio block + ext4 so the root partition is found under the VirtIO disk.
 mkdir -p "$MNT/etc/mkinitfs"
 echo 'features="ata base ext4 scsi virtio vfat"' > "$MNT/etc/mkinitfs/mkinitfs.conf"
 
 step 12 "trim: apk cache, docs, man pages, non-English locales, unused driver families"
 chroot "$MNT" /bin/sh -c 'rm -rf /var/cache/apk/* /usr/share/man /usr/share/doc /usr/share/info /usr/share/gtk-doc' || true
 find "$MNT/usr/share/locale" -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
-# Unused driver families for a VM with virtio/VGA/e1000/intel-hda. Block, virtio, ext4, DRM/fb, sound kept.
+# Unused driver families for a VM with virtio-gpu/virtio-net/intel-hda. Block, virtio, ext4, DRM/fb, sound kept.
 for fam in drivers/net/wireless drivers/bluetooth drivers/media drivers/staging drivers/isdn drivers/nfc drivers/infiniband net/wireless net/bluetooth; do
   for d in "$MNT"/lib/modules/*/kernel/$fam; do [ -d "$d" ] && rm -rf "$d"; done
 done
@@ -347,7 +288,7 @@ for d in "$MNT"/lib/modules/*; do
 done
 du -sh "$MNT" 2>/dev/null || true
 
-step 13 "fstab, initramfs, GRUB EFI ($EFI_TARGET)"
+step 13 "fstab, initramfs, GRUB EFI (arm64-efi)"
 cat > "$MNT/etc/fstab" <<'FSTAB'
 LABEL=ROOT  /          ext4  defaults,noatime  0 1
 LABEL=EFI   /boot/efi  vfat  defaults          0 2
@@ -362,7 +303,7 @@ for m in virtio_blk ext4; do
   echo "$INITRD_LIST" | grep -q "$m" || { echo "::error::initramfs is missing $m module" >&2; exit 1; }
 done
 log "initramfs contains virtio_blk and ext4"
-chroot "$MNT" /bin/sh -c "grub-install --target=$EFI_TARGET --efi-directory=/boot/efi --removable --no-nvram"
+chroot "$MNT" /bin/sh -c "grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram"
 ls -l "$MNT/boot/efi/EFI/BOOT/" || { echo '::error::ESP has no EFI/BOOT directory after grub-install' >&2; exit 1; }
 chroot "$MNT" /bin/sh -c 'grub-mkconfig -o /boot/grub/grub.cfg'
 log "grub.cfg linux line:"
@@ -378,9 +319,8 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet dhcp
 NETIF
-# Static fallback resolvers for the image: QEMU user-mode DNS first, then a public resolver.
-# The DHCP client rewrites this file on boot when the lease carries DNS servers.
-printf 'nameserver 10.0.2.3\nnameserver 1.1.1.1\n' > "$MNT/etc/resolv.conf"
+# Static fallback resolvers for the image: public resolvers. The DHCP client rewrites this file on boot when the lease carries DNS servers.
+printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > "$MNT/etc/resolv.conf"
 chroot "$MNT" /bin/sh -c 'rc-update add devfs sysinit; rc-update add dmesg sysinit; rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add bootmisc boot; rc-update add syslog boot; rc-update add networking boot; rc-update add hwclock boot' || log 'warning: rc-update returned non-zero'
 
 step 15 "clear apk cache, zero free space, unmount and detach"
@@ -398,20 +338,21 @@ losetup -d "$LOOP"
 LOOP=""
 trap - EXIT
 
-step 16 "assemble UTM bundle at $BUNDLE (target $UTM_TARGET, display $UTM_DISPLAY)"
+step 16 "assemble UTM bundle at $BUNDLE (Apple Virtualization, target $UTM_TARGET, display $UTM_DISPLAY)"
 mkdir -p "$BUNDLE/Data"
 mv "$IMG" "$BUNDLE/Data/disk.img"
-# Keys and structure follow UTM's decoders. PS2Controller is on so the keyboard works without manual tweaks.
+# Apple Virtualization backend (VZVirtualMachine): native Hypervisor, aarch64 guest, VirtIO disk, virtio-gpu,
+# VirtioFS directory share. No QEMU, no TCG software emulation. Branding matches the repo's bundle/HomeCoffee.utm/config.plist.
 cat > "$BUNDLE/config.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>ConfigurationVersion</key><integer>4</integer>
-  <key>Backend</key><string>QEMU</string>
+  <key>Backend</key><string>Apple</string>
   <key>Information</key>
   <dict>
-    <key>Name</key><string>HomeCoffee 1.0</string>
+    <key>Name</key><string>HomeCoffee 1.0 (Red Star OS 3.0 Aqua)</string>
     <key>UUID</key><string>6F1C2A9E-3B7D-4E21-9C55-52ED5A0A1234</string>
     <key>IconCustom</key><false/>
   </dict>
@@ -420,39 +361,10 @@ cat > "$BUNDLE/config.plist" <<PLIST
     <key>Architecture</key><string>$ARCH</string>
     <key>Target</key><string>$UTM_TARGET</string>
     <key>CPU</key><string>default</string>
-    <key>CPUFlagsAdd</key><array/>
-    <key>CPUFlagsRemove</key><array/>
     <key>CPUCount</key><integer>2</integer>
-    <key>ForceMulticore</key><false/>
-    <key>MemorySize</key><integer>512</integer>
-    <key>JITCacheSize</key><integer>0</integer>
-  </dict>
-  <key>QEMU</key>
-  <dict>
-    <key>DebugLog</key><false/>
+    <key>MemorySize</key><integer>2048</integer>
+    <key>Hypervisor</key><true/>
     <key>UEFIBoot</key><true/>
-    <key>RNGDevice</key><true/>
-    <key>BalloonDevice</key><false/>
-    <key>TPMDevice</key><false/>
-    <key>Hypervisor</key><false/>
-    <key>TSO</key><false/>
-    <key>RTCLocalTime</key><false/>
-    <key>PS2Controller</key><true/>
-    <key>InterruptRemapping</key><true/>
-    <key>MemoryLock</key><true/>
-    <key>AdditionalArguments</key><array/>
-  </dict>
-  <key>Input</key>
-  <dict>
-    <key>UsbBusSupport</key><string>3.0</string>
-    <key>UsbSharing</key><false/>
-    <key>MaximumUsbShare</key><integer>3</integer>
-  </dict>
-  <key>Sharing</key>
-  <dict>
-    <key>DirectoryShareMode</key><string>None</string>
-    <key>DirectoryShareReadOnly</key><false/>
-    <key>ClipboardSharing</key><false/>
   </dict>
   <key>Drive</key>
   <array>
@@ -478,20 +390,17 @@ cat > "$BUNDLE/config.plist" <<PLIST
   <key>Network</key>
   <array>
     <dict>
-      <key>Mode</key><string>Emulated</string>
+      <key>Mode</key><string>Shared</string>
       <key>Hardware</key><string>$UTM_NET</string>
       <key>MacAddress</key><string>52:54:00:12:34:56</string>
-      <key>IsolateFromHost</key><false/>
-      <key>PortForward</key><array/>
     </dict>
   </array>
-  <key>Serial</key>
-  <array>
-    <dict>
-      <key>Mode</key><string>Terminal</string>
-      <key>Target</key><string>Auto</string>
-    </dict>
-  </array>
+  <key>Sharing</key>
+  <dict>
+    <key>DirectoryShareMode</key><string>VirtioFS</string>
+    <key>DirectoryShareReadOnly</key><false/>
+    <key>ClipboardSharing</key><false/>
+  </dict>
   <key>Sound</key>
   <array>
     <dict>
