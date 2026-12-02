@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       arch:
-        description: 'Guest architecture'
+        description: 'Guest architecture (build-utm.sh only supports aarch64)'
         type: choice
-        options: [x86_64, aarch64]
-        default: x86_64
+        options: [aarch64]
+        default: aarch64
       disk_size_gb:
         description: 'Raw disk size (GB)'
         type: string
@@ -24,10 +24,11 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    # build-utm.sh refuses any host that is not aarch64 (no emulation), so this must be an arm64 runner.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      ARCH: ${{ inputs.arch || 'x86_64' }}
+      ARCH: ${{ inputs.arch || 'aarch64' }}
       DISK_GB: ${{ inputs.disk_size_gb || '2' }}
       RELEASE_TAG: nightly
       MAX_ZIP_MB: '150'
@@ -53,15 +54,7 @@ jobs:
           apt_retry install -y --no-install-recommends gdisk dosfstools e2fsprogs util-linux parted kpartx curl ca-certificates zip unzip hfsprogs \
             || { echo '::error::apt-get install of base tools failed'; exit 1; }
           command -v mkfs.hfsplus >/dev/null || { echo '::error::mkfs.hfsplus missing after hfsprogs install'; exit 1; }
-          if [ "$ARCH" = aarch64 ]; then
-            echo "[workflow] aarch64 requested: installing qemu-user-static for emulation"
-            apt_retry install -y --no-install-recommends qemu-user-static binfmt-support \
-              || { echo '::error::apt-get install of qemu-user-static failed'; exit 1; }
-            sudo update-binfmts --enable || true
-            [ -x /usr/bin/qemu-aarch64-static ] || { echo '::error::/usr/bin/qemu-aarch64-static missing'; exit 1; }
-          else
-            echo "[workflow] native $ARCH build: qemu not needed, skipping"
-          fi
+          echo "[workflow] native $ARCH build on arm64 host: no qemu needed, skipping"
           echo "[workflow] step 2 done"
 
       - name: Step 3 - build disk image and UTM bundle
@@ -91,80 +84,12 @@ jobs:
         run: |
           set -e
           echo "[workflow] verifying bundle"
-          test -f build/HomeCoffee-1.0.utm/config.plist
-          test -f build/HomeCoffee-1.0.utm/Data/disk.img
-          ls -lh build/HomeCoffee-1.0.utm build/HomeCoffee-1.0.utm/Data
-          grep -E 'Target|Architecture|Display|Hardware|PS2Controller' build/HomeCoffee-1.0.utm/config.plist
-          python3 -c "import plistlib; d=plistlib.load(open('build/HomeCoffee-1.0.utm/config.plist','rb')); assert d['ConfigurationVersion']==4; assert d['Backend']=='QEMU'; assert d['QEMU']['PS2Controller'] is True; assert d['Information']['Name']=='HomeCoffee 1.0'; [d[k] for k in ('Information','System','QEMU','Input','Sharing','Drive','Display','Network','Serial','Sound')]; print('config.plist keys OK')"
+          test -f build/HomeCoffee.utm/config.plist
+          test -f build/HomeCoffee.utm/Data/disk.img
+          ls -lh build/HomeCoffee.utm build/HomeCoffee.utm/Data
+          grep -E 'Target|Architecture|Display|Hardware' build/HomeCoffee.utm/config.plist
+          python3 -c "import plistlib; d=plistlib.load(open('build/HomeCoffee.utm/config.plist','rb')); assert d['ConfigurationVersion']==4; assert d['Backend']=='Apple'; assert d['System']['Architecture']=='aarch64'; assert d['Information']['Name']=='HomeCoffee 1.0 (Red Star OS 3.0 Aqua)'; [d[k] for k in ('Information','System','Sharing','Drive','Display','Network','Sound')]; print('config.plist keys OK')"
           echo "[workflow] bundle verified"
-
-      - name: Step 5b - install QEMU and OVMF for headless boot check
-        if: env.ARCH == 'x86_64'
-        shell: bash
-        run: |
-          set -e
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends qemu-system-x86 ovmf
-          command -v qemu-system-x86_64
-          ls -l /usr/share/OVMF/ || true
-
-      - name: Step 5c - headless QEMU boot sanity check (serial log, fail on panic or no homecoffee login)
-        if: env.ARCH == 'x86_64'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -uo pipefail
-          # build/ was created by the root (sudo) build step, so take it back before writing into it.
-          sudo chown -R "$(id -u):$(id -g)" build || true
-          BUNDLE=build/HomeCoffee-1.0.utm
-          LOG=build/boot-serial.log
-          rm -f "$LOG"
-          # Firmware: pick the 4M variants when present, fail loudly if missing.
-          OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
-          [ -f "$OVMF_CODE" ] || OVMF_CODE=/usr/share/OVMF/OVMF_CODE.fd
-          [ -f "$OVMF_CODE" ] || { echo '::error::OVMF_CODE firmware not found in /usr/share/OVMF'; exit 1; }
-          OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd
-          [ -f "$OVMF_VARS_SRC" ] || OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS.fd
-          [ -f "$OVMF_VARS_SRC" ] || { echo '::error::OVMF_VARS firmware not found in /usr/share/OVMF'; exit 1; }
-          # Writable vars copy; the disk is copied so the bundle stays untouched.
-          cp "$OVMF_VARS_SRC" build/OVMF_VARS.fd || { echo '::error::could not copy OVMF vars'; exit 1; }
-          cp "$BUNDLE/Data/disk.img" build/boot-test.img || { echo '::error::could not copy disk image'; exit 1; }
-          # Use KVM when the runner exposes it; otherwise fall back to TCG (slower).
-          ACCEL=tcg; CPU=max
-          if [ -w /dev/kvm ]; then ACCEL=kvm; CPU=host; fi
-          echo "[boot-check] accel=$ACCEL cpu=$CPU firmware=$OVMF_CODE"
-          rc=0
-          timeout 600 qemu-system-x86_64 \
-            -machine q35,accel=$ACCEL -cpu $CPU -m 512 -smp 2 \
-            -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-            -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
-            -drive if=virtio,format=raw,file=build/boot-test.img \
-            -device virtio-vga -device e1000,netdev=n0 -netdev user,id=n0 \
-            -display none -no-reboot \
-            -serial file:"$LOG" \
-            -monitor none || rc=$?
-          echo "[boot-check] qemu exit code: $rc (124 means the time limit was reached, which is expected for a running system)"
-          echo "[boot-check] ===== last 120 lines of serial log ====="
-          tail -n 120 "$LOG" 2>/dev/null || true
-          if [ ! -s "$LOG" ]; then
-            echo '::error::boot check produced an empty serial log (qemu may not have started)'; exit 1
-          fi
-          if grep -Eq 'Kernel panic|Attempted to kill init|VFS: Unable to mount root' "$LOG"; then
-            echo '::error::boot check found a kernel panic or root mount failure'; exit 1
-          fi
-          if ! grep -q 'homecoffee login' "$LOG"; then
-            echo '::error::boot check did not reach the homecoffee login prompt on ttyS0 within the time limit'; exit 1
-          fi
-          echo "[boot-check] PASS: system booted to the homecoffee login prompt with no panic"
-
-      - name: Step 5d - upload serial boot log (always, for diagnosis)
-        if: always() && env.ARCH == 'x86_64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: boot-serial-log-${{ env.ARCH }}
-          path: build/boot-serial.log
-          if-no-files-found: warn
-          retention-days: 7
 
       - name: Step 5e - build Infinite Mac HFS+ disk (HomeCoffee-InfiniteMac.img)
         shell: bash
@@ -183,11 +108,10 @@ jobs:
         run: |
           set -e
           sudo chown -R "$(id -u):$(id -g)" build
-          rm -f build/boot-test.img build/OVMF_VARS.fd
           cd build
           ZIP="HomeCoffee-1.0-${ARCH}.utm.zip"
           rm -f "$ZIP" "$ZIP.sha256"
-          zip -9 -r -q "$ZIP" HomeCoffee-1.0.utm
+          zip -9 -r -q "$ZIP" HomeCoffee.utm
           sha256sum "$ZIP" > "$ZIP.sha256"
           SIZE_MB=$(( $(stat -c %s "$ZIP") / 1024 / 1024 ))
           echo "[workflow] $ZIP size: ${SIZE_MB} MB (soft limit ${MAX_ZIP_MB} MB)"
@@ -228,10 +152,10 @@ jobs:
           fail_on_unmatched_files: true
           body: |
             HomeCoffee 1.0 (Kofi / Домокофе), automated build from commit ${{ github.sha }} (${{ github.ref_name }}).
-            Architecture: ${{ env.ARCH }}. Download HomeCoffee-1.0-${{ env.ARCH }}.utm.zip, unzip it, and open HomeCoffee 1.0.utm in UTM.
+            Architecture: ${{ env.ARCH }}. Download HomeCoffee-1.0-${{ env.ARCH }}.utm.zip, unzip it, and open HomeCoffee.utm in UTM.
             Infinite Mac: use disk URL https://github.com/AdrianMannaCodes/HomeCoffee/releases/download/nightly/HomeCoffee-InfiniteMac.img (HFS+ data disk, see docs/INFINITE_MAC.md; not bootable, compatibility unverified).
-            Settings: Q35, x86_64, UEFI, 512 MB RAM, 2 cores, VGA display, 2 GB virtio disk, PS/2 keyboard on.
-            The desktop starts automatically on tty1. Full GUI desktop (Xorg, Chromium kiosk, nodejs). This is a development build.
+            Settings: Apple Virtualization backend, aarch64, 2 cores, 2048 MB RAM, virtio-gpu display, 2 GB virtio disk.
+            This is a development build.
           files: |
             build/HomeCoffee-1.0-${{ env.ARCH }}.utm.zip
             build/HomeCoffee-1.0-${{ env.ARCH }}.utm.zip.sha256
